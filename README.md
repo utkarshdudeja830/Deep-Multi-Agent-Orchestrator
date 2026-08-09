@@ -4,7 +4,7 @@ A deep multi-agent orchestration system that runs entirely on local language mod
 
 Because those agents write code that is then executed, every generated program runs inside a sandbox rather than on the host. Docker is the default backend — no network, capped memory and CPU, a read-only root filesystem, and the workspace as the only writable mount — with Bubblewrap available as a lighter-weight alternative and an explicitly unsafe mode reserved for throwaway experiments. Model selection sits behind a LiteLLM Router, so the model backing each role can be swapped without touching agent code.
 
-Built and tuned for consumer hardware — an 8GB GPU with 16GB of system RAM — where context length and VRAM residency are the binding constraints rather than cost.
+Built and tuned for consumer hardware — an 8GB GPU or more with 16GB of system RAM — where context length and VRAM residency are the binding constraints rather than cost.
 
 ## Features
 
@@ -40,21 +40,29 @@ The filesystem surface adapts to the installed deepagents build. Where the frame
 
 ```
 .
-├── README.md          # Project documentation
-├── agents.py          # Orchestrator, sub-agents, tools, sandbox construction
-├── router.py          # LiteLLM Router config and model aliases
-├── start.sh           # Preflight checks and launcher
-├── pre.sh             # One-time dependency and model setup
-├── requirements.txt   # Python dependencies
-└── workspace/         # Real on-disk workspace (created at runtime)
+├── README.md              # Project documentation
+├── requirements.txt       # Python dependencies
+├── output
+│   └── output.txt         # Sample end-to-end run trace
+└── src
+    ├── agents.py          # Orchestrator, sub-agents, tools, sandbox construction
+    ├── router.py          # LiteLLM Router config and model aliases
+    ├── start.sh           # Preflight checks and launcher
+    ├── pre.sh             # One-time dependency and model setup
+    └── workspace          # Real on-disk workspace, written by the agents
+        ├── parser.py
+        ├── plan.md
+        └── sample.csv
 ```
+
+The workspace is resolved relative to the working directory, so all scripts are run from inside `src`. The files committed there are artefacts from the sample run in `output/` and are overwritten on the next execution.
 
 ## Prerequisites
 
 - Python 3.10+
 - [Ollama](https://ollama.com) running locally on port 11434
 - Docker (recommended) or Bubblewrap for sandboxed execution
-- Approximately 8GB of VRAM, or sufficient system RAM for CPU inference
+- Approximately 8GB of VRAM or more, or sufficient system RAM for CPU inference
 - Dependencies listed in `requirements.txt` (`deepagents`, `langchain-litellm`, `litellm`)
 
 Base models pulled through Ollama:
@@ -84,15 +92,17 @@ ollama pull deepseek-r1:1.5b
    ```
 4. Run the one-time setup, which installs the sandbox and builds the context-extended model variants:
    ```bash
+   cd src
    bash pre.sh
    ```
    Ollama defaults to a 4096-token context, which is too small for a system prompt, a plan, and file contents together. The setup step bakes an 8192-token context into derived `*-ctx` models, because per-request context parameters are not reliably preserved through the routing layer.
 
 ## Usage
 
-Launch through the wrapper, which verifies Ollama is reachable, confirms the sandbox is usable, pulls the container image if needed, and creates any missing model variants:
+Launch through the wrapper from inside `src`, which verifies Ollama is reachable, confirms the sandbox is usable, pulls the container image if needed, and creates any missing model variants:
 
 ```bash
+cd src
 ./start.sh
 ```
 
@@ -115,7 +125,7 @@ To change the model behind any role, edit the alias in `router.py`. The agents r
 ## Example
 
 ```
-$ ./start.sh
+$ cd src && ./start.sh
 sandbox: docker
 filesystem: workspace + scratchpad
 Write a Python function that parses a CSV of (date, region, amount) rows and
@@ -162,5 +172,5 @@ workspace: parser.py, plan.md, sample.csv
 
 | Branch | Description |
 |---|---|
-| `v2` | Routed, sandboxed, single-filesystem architecture (current) |
+| `master` | Routed, sandboxed, single-filesystem architecture (current) |
 | `v1` | Direct Ollama bindings, dual filesystem, unsandboxed execution |
