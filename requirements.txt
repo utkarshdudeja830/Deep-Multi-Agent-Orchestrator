@@ -2,8 +2,6 @@
 deepagents
 langchain-core
 
-# Local model bindings
-langchain-ollama
-
-# Direct /api/chat calls for non-tool-calling reviewer models
-requests
+# Model routing
+litellm
+langchain-litellm

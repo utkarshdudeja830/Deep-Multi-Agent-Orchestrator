@@ -1,42 +1,50 @@
-# Deep-Multi-Agent-Orchestrator — v1
+# Deep-Multi-Agent-Orchestrator
 
-> Historical branch. This is the first working version of the system, built directly against Ollama with no routing or sandboxing layer. The current architecture lives on `master`; see the comparison at the end of this document.
+A deep multi-agent orchestration system that runs entirely on local language models, with no API keys and no data leaving the machine. A planning agent decomposes a goal and delegates implementation, research, and review to specialised sub-agents, each operating in its own isolated context window.
 
-A multi-agent system that runs entirely on local language models. An orchestrator plans a goal, delegates to specialised sub-agents for research, implementation, and review, and verifies results using models with different weights than the one that produced the work. Designed to operate within an 8GB/12GB VRAM and 16GB RAM budget, where the practical limits are context length and how many checkpoints can stay resident at once.
+Because those agents write code that is then executed, every generated program runs inside a sandbox rather than on the host. Docker is the default backend — no network, capped memory and CPU, a read-only root filesystem, and the workspace as the only writable mount — with Bubblewrap available as a lighter-weight alternative and an explicitly unsafe mode reserved for throwaway experiments. Model selection sits behind a LiteLLM Router, so the model backing each role can be swapped without touching agent code.
+
+Built and tuned for consumer hardware — an 8GB GPU with 16GB of system RAM — where context length and VRAM residency are the binding constraints rather than cost.
 
 ## Features
 
-- Fully local inference through Ollama with no external API calls.
-- Three specialised sub-agents — researcher, coder, reviewer — each with an isolated context window.
-- Independent verification tools backed by separate models, including ones with no tool-calling ability.
-- A real on-disk workspace alongside the framework's in-memory scratchpad, so generated code can be imported and executed.
-- Runtime detection of the installed framework's schema, avoiding a hard version pin.
-- Streaming trace of tool calls and sub-agent dispatch, with artefacts surviving interruption.
+- Fully local inference through Ollama; no external API calls at any stage.
+- Role-based model routing (`fast`, `smart`, `reason`) with automatic retries, cooldowns, and fallbacks.
+- Sandboxed code execution with three selectable backends: Docker, Bubblewrap, or unrestricted.
+- Cross-model verification — review and fact-checking are pinned to different weights than the agent being reviewed.
+- A single real on-disk workspace, so anything an agent writes can actually be imported and run.
+- Preflight checks that validate the runtime before a job starts rather than twenty minutes into it.
+- Streaming trace of every tool call and sub-agent dispatch, with detection of silent mid-task termination.
 
 ## Overview
 
-**Orchestration.** The main agent is instructed to plan before acting, delegate rather than implement, and treat its own context as the scarce resource. Sub-agents run in isolated context windows and return only a summary, so the orchestrator sees a working result rather than the attempts that produced it. On an 8192-token budget this isolation is what keeps a run from overflowing.
+The system is organised in three layers.
 
-| Sub-agent | Responsibility |
-|---|---|
-| `researcher` | Investigates one specific question and writes findings, distinguishing verified facts from assumptions. Does not implement. |
-| `coder` | Saves an implementation, exercises it through the execution tool, iterates up to three times, and reports only on proven output. |
-| `reviewer` | Reads the finished artefacts, requests a second opinion, and returns SHIP or REVISE. Prohibited from editing. |
+**Routing layer (`router.py`).** Every model is registered under a semantic alias rather than a concrete name. `smart` backs the orchestrator, coder, and reviewer; `fast` backs research and load-balances across two small models; `reason` handles structured verification. The router applies a simple-shuffle strategy across replicas of an alias, retries failed calls twice, cools a model down for 30 seconds after repeated failures, and falls back from `fast` to `smart`. Reasoning-token emission is explicitly disabled for the agent models — thinking blocks displace the tool call in the response and cause the graph to terminate early — and parameter dropping is turned off so that setting survives the request path.
 
-**Models.** The orchestrator and the workers share a single 9B checkpoint, which makes sub-agent dispatch free — no reload, no eviction. A 4B model is configured as an optional cheap worker for long mechanical jobs, with the caveat that invoking it evicts the larger model and the reload usually costs more than it saves. Context length is raised to 8192 tokens, since the framework's system prompt, plan, and file contents do not fit in Ollama's 4096-token default, and residency is held for thirty minutes so the orchestrator is never evicted mid-run.
+**Agent layer (`agents.py`).** A deepagents orchestrator plans against a numbered `plan.md` and delegates to three sub-agents, each with an isolated context window that returns only a summary to the planner:
 
-**Verification.** Two tools bypass the framework entirely and call the Ollama chat endpoint directly, which makes models without tool-calling support usable as reviewers. `critique` runs on a phi3 checkpoint and returns the single most important flaw or `CLEAN`; `verify_claim` runs a claim against its evidence on a reasoning model, strips its thinking block, and returns SUPPORTED, CONTRADICTED, or UNSUPPORTED. Both hold VRAM only briefly so the primary model reclaims it immediately. Using different weights for review is the point — a model asked to review its own output almost always approves it.
+| Sub-agent | Alias | Responsibility |
+|---|---|---|
+| `coder` | `smart` @ 0.1 | Writes Python, tests it, iterates up to three times, reports only on proven output |
+| `reviewer` | `smart` @ 0.0 | Reads the artefacts, requests a second opinion, returns SHIP or REVISE |
+| `researcher` | `fast` @ 0.2 | Investigates a single question and writes findings, separating verified from assumed |
 
-**Two filesystems.** The framework provides `write_file` and `read_file`, which operate on a virtual filesystem held in graph state. Agents can see those files but a subprocess cannot. A parallel `save_file` tool writes to a real directory on disk, and code intended for execution must go through it. The distinction is stated in the orchestrator prompt, repeated in every tool docstring, and reinforced by an import-error hint that lists what is actually present on disk.
+Two verification tools sit outside the agent hierarchy. `critique` is pinned to a phi3 checkpoint so that review never routes back to the model that produced the work, and `verify_claim` runs a claim against its evidence on a reasoning model and normalises the response to one of SUPPORTED, CONTRADICTED, or UNSUPPORTED.
 
-**Version tolerance.** The framework renamed its prompt parameter and changed the shape of the per-sub-agent model override between releases. Rather than pin a version, the module inspects the real function signature and the sub-agent schema at import time and emits whichever form the installed build accepts, with a fallback that drops the override entirely — harmless here, since every sub-agent already shares the orchestrator's checkpoint.
+**Execution layer.** Model-generated code is written to a real workspace directory and executed through `run_python` inside the configured sandbox. The workspace is the process working directory, so saved modules import by bare name. Under Docker the process runs with no network, a 512MB memory ceiling, one CPU, a 64-process limit, a read-only root filesystem, and host UID mapping so artefacts remain editable afterwards. Under Bubblewrap the system paths are bound read-only, all namespaces are unshared, and the workspace is the only writable mount.
+
+The filesystem surface adapts to the installed deepagents build. Where the framework permits its virtual scratchpad to be disabled, it is — leaving exactly one set of file tools (`save_file`, `read_workspace`, `edit_workspace`, `list_workspace`) and removing an entire class of failure where a small model reaches for the wrong pair and burns turns on "not found". Where it cannot be disabled, the system prompt is rewritten to describe both filesystems and their boundary.
 
 ## Project Structure
 
 ```
 .
 ├── README.md          # Project documentation
-├── agent.py           # Orchestrator, sub-agents, tools, model configuration
+├── agents.py          # Orchestrator, sub-agents, tools, sandbox construction
+├── router.py          # LiteLLM Router config and model aliases
+├── start.sh           # Preflight checks and launcher
+├── pre.sh             # One-time dependency and model setup
 ├── requirements.txt   # Python dependencies
 └── workspace/         # Real on-disk workspace (created at runtime)
 ```
@@ -45,82 +53,114 @@ A multi-agent system that runs entirely on local language models. An orchestrato
 
 - Python 3.10+
 - [Ollama](https://ollama.com) running locally on port 11434
-- Approximately 8GB of VRAM or more, or sufficient system RAM for CPU inference
-- Dependencies listed in `requirements.txt` (`deepagents`, `langchain-ollama`, `requests`)
+- Docker (recommended) or Bubblewrap for sandboxed execution
+- Approximately 8GB of VRAM, or sufficient system RAM for CPU inference
+- Dependencies listed in `requirements.txt` (`deepagents`, `langchain-litellm`, `litellm`)
 
-Models pulled through Ollama:
+Base models pulled through Ollama:
 
 ```bash
-ollama pull qwen3.5:9b
 ollama pull qwen3:4b
 ollama pull phi3:3.8b
+ollama pull qwen3.5:9b
 ollama pull deepseek-r1:1.5b
 ```
 
 ## Setup
 
-1. Clone the repository and check out this branch:
+1. Clone the repository:
    ```bash
    git clone <repository-url>
    cd Deep-Multi-Agent-Orchestrator
-   git checkout v1
    ```
 2. Create and activate a virtual environment:
    ```bash
-   python3 -m venv venv
+   python -m venv venv
    source venv/bin/activate   # On Windows: venv\Scripts\activate
    ```
 3. Install dependencies:
    ```bash
-   pip3 install --no-cache-dir -r requirements.txt
+   pip install --no-cache-dir -r requirements.txt
    ```
-4. Confirm Ollama is serving:
+4. Run the one-time setup, which installs the sandbox and builds the context-extended model variants:
    ```bash
-   curl -s http://localhost:11434/api/tags
+   bash pre.sh
    ```
+   Ollama defaults to a 4096-token context, which is too small for a system prompt, a plan, and file contents together. The setup step bakes an 8192-token context into derived `*-ctx` models, because per-request context parameters are not reliably preserved through the routing layer.
 
 ## Usage
 
-Run the module directly. The goal is defined at the bottom of `agent.py`; edit it there or import `main()` and pass your own.
+Launch through the wrapper, which verifies Ollama is reachable, confirms the sandbox is usable, pulls the container image if needed, and creates any missing model variants:
 
 ```bash
-python3 agent.py
+./start.sh
 ```
 
-Progress streams as it happens — outgoing tool calls, returning results, and sub-agent dispatch — which matters when a single step takes minutes. Interrupting a run leaves everything already written to disk intact.
+Select a sandbox backend with the `SANDBOX` environment variable:
+
+```bash
+SANDBOX=docker ./start.sh   # default — strongest isolation
+SANDBOX=bwrap  ./start.sh   # lighter, ~5ms startup
+SANDBOX=none   ./start.sh   # no isolation; throwaway experiments only
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SANDBOX` | `docker` | Execution backend for model-written code |
+| `OLLAMA_MAX_LOADED_MODELS` | `2` | Concurrent models held in VRAM |
+| `OLLAMA_KEEP_ALIVE` | `30m` | Residency window before a model is evicted |
+
+To change the model behind any role, edit the alias in `router.py`. The agents request aliases, never concrete model names, so a swap requires no changes to `agents.py`.
 
 ## Example
 
 ```
-$ python agent.py
-[deepagents: prompt kwarg = 'system_prompt']
-[deepagents: subagent model key = model_settings]
-GOAL: Write a Python function that parses a CSV of (date, region, amount) rows
-and returns totals per month per region. Handle malformed rows gracefully.
-Verify it works, then have it reviewed.
-WORKSPACE: /home/user/project/workspace
-======================================================================
+$ ./start.sh
+sandbox: docker
+filesystem: workspace + scratchpad
+Write a Python function that parses a CSV of (date, region, amount) rows and
+returns totals per month per region. Handle malformed rows. Verify it works,
+then have it reviewed.
+============================================================
 
-  -> write_todos({'todos': [...]})
-  -> task({'subagent_type': 'coder', 'description': 'Implement parse_csv...'})
-  <- Saved parser.py and verified against a fixture including a malformed row.
-  -> task({'subagent_type': 'reviewer', 'description': 'Review parser.py...'})
-  <- SHIP — totals correct, malformed rows skipped without raising.
+  -> save_file({'filename': 'plan.md', ...})
+  <- saved plan.md
 
-The function groups rows by (month, region) and returns their totals, skipping
-rows that are short or contain a non-numeric amount.
+  -> save_file({'filename': 'parser.py', ...})
+  <- saved parser.py (import it as parser)
 
-======================================================================
-SCRATCHPAD (virtual): findings.md
-WORKSPACE (real, on disk): parser.py
+  -> run_python({'code': "import parser; print(parser.parse_csv('sample.csv'))"})
+  <- {('2023-01', 'East'): 100.0, ('2023-01', 'West'): 200.0, ('2023-02', 'East'): 150.0}
+
+  -> task({'description': 'Review the CSV parser for malformed-row handling...'})
+  <- REVISE — no handling for an invalid file path.
+
+  -> save_file({'filename': 'parser.py', ...})
+  -> run_python(...)
+  <- Row skipped: invalid value (abc).
+     {('2023-01', 'East'): 100.0, ('2023-01', 'West'): 200.0, ('2023-02', 'East'): 150.0}
+
+  -> task({'description': 'Confirm the revision handles invalid paths...'})
+  <- SHIP
+
+The parser handles malformed rows with explicit diagnostics and invalid paths
+with an error message, returning accurate monthly totals per region.
+
+============================================================
+workspace: parser.py, plan.md, sample.csv
 ```
 
-## Notes and Known Limitations
+## Notes
 
-These are the constraints that motivated the rewrite on `master`:
+- Isolation is the default posture: model-generated code is untrusted, and `SANDBOX=none` runs it with the privileges of the invoking user.
+- Runs are measured in minutes, not seconds. Local throughput, not orchestration overhead, is the limiting factor, so sub-agent tasks should be narrow and specific.
+- If a model emits a reasoning block instead of a tool call, the graph ends its turn mid-task and the transcript resembles a successful finish. The runner flags this case explicitly; the fix is to confirm reasoning is disabled for that alias in `router.py`.
+- Allocation failures during execution usually mean the context length no longer fits alongside the weights. Rebuild the `*-ctx` variants at 6144 tokens.
+- Cost-map warnings from LiteLLM at startup are expected for local models and can be ignored.
 
-- **No sandbox.** Model-generated code is executed as a plain subprocess with the privileges of the invoking user. This is the most significant limitation of v1.
-- **Two filesystems.** Small models routinely reach for the wrong pair of file tools and lose turns to "not found" errors, despite the prompt guidance and error hints.
-- **Hardcoded model bindings.** Every model is constructed inline, so changing which model backs a role means editing agent code, and there is no retry, cooldown, or fallback when one fails.
-- **Per-sub-agent tool restrictions are unenforced.** The framework build resolves sub-agent tool names into raw functions that the graph rejects, so tools are inherited from the orchestrator and role boundaries are maintained by prompt alone.
-- Allocation failures during a run mean the context no longer fits alongside the weights; reduce `num_ctx` to 6144.
+## Version History
+
+| Branch | Description |
+|---|---|
+| `v2` | Routed, sandboxed, single-filesystem architecture (current) |
+| `v1` | Direct Ollama bindings, dual filesystem, unsandboxed execution |
