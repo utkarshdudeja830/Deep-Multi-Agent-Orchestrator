@@ -1,6 +1,6 @@
 # Deep-Multi-Agent-Orchestrator — v1
 
-> Historical branch. This is the first working version of the system, built directly against Ollama with no routing or sandboxing layer. The current architecture lives on `master`; see the comparison at the end of this document.
+> Historical branch. This is the first working version of the system, built directly against Ollama with no routing or sandboxing layer. The current architecture lives on `v2` branch; see the comparison at the end of this document.
 
 A multi-agent system that runs entirely on local language models. An orchestrator plans a goal, delegates to specialised sub-agents for research, implementation, and review, and verifies results using models with different weights than the one that produced the work. Designed to operate within an 8GB/12GB VRAM and 16GB RAM budget, where the practical limits are context length and how many checkpoints can stay resident at once.
 
